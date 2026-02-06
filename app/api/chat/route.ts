@@ -3,7 +3,8 @@ import type { ChatMessage } from "@/types";
 import { createSSEStream } from "@/lib/stream";
 import { orchestrate } from "@/lib/orchestrator";
 
-export const runtime = "edge";
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
   let body: { messages?: unknown; sessionId?: unknown };

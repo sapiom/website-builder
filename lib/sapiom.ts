@@ -1,8 +1,8 @@
-const SAPIOM_API_KEY = process.env.SAPIOM_API_KEY;
+import { createFetch } from "@sapiom/fetch";
 
-if (!SAPIOM_API_KEY) {
-  console.warn("SAPIOM_API_KEY is not set. API calls will fail.");
-}
+const sapiomFetchClient = createFetch({
+  apiKey: process.env.SAPIOM_API_KEY,
+});
 
 export async function sapiomFetch(
   service: string,
@@ -15,13 +15,12 @@ export async function sapiomFetch(
 ): Promise<Response> {
   const { method = "POST", body, headers = {} } = options;
 
-  const url = `https://api.sapiom.com/v1/${service}${path}`;
+  const url = `https://${service}.services.sapiom.ai${path}`;
 
-  return fetch(url, {
+  return sapiomFetchClient(url, {
     method,
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${SAPIOM_API_KEY}`,
       ...headers,
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),

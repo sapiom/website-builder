@@ -2,7 +2,7 @@ import type { ChatMessage, StreamEvent, ToolCall, ToolResultMessage } from "@/ty
 import { sapiomFetch } from "./sapiom";
 import { TOOL_DEFINITIONS, TOOL_EXECUTORS } from "./tools";
 
-const MODEL = "anthropic/claude-sonnet-4-20250514";
+const MODEL = "anthropic/claude-sonnet-4.5";
 const MAX_ITERATIONS = 10;
 
 const SYSTEM_PROMPT = `You are an expert web developer that builds beautiful, modern single-page websites.
@@ -67,21 +67,149 @@ interface ToolCallAccumulator {
   };
 }
 
+/** Result of parsing either a streaming or non-streaming OpenAI response */
+interface ParsedResponse {
+  content: string;
+  finishReason: string | null;
+  toolCalls: ToolCall[];
+}
+
+/**
+ * Parse a non-streaming OpenAI chat completion response.
+ */
+function parseNonStreamingResponse(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  data: any,
+  emitEvent: (event: StreamEvent) => void
+): ParsedResponse {
+  const choice = data.choices?.[0];
+  const content = choice?.message?.content || "";
+  const finishReason = choice?.finish_reason || null;
+  const rawToolCalls = choice?.message?.tool_calls || [];
+
+  // Emit content as a single delta + complete
+  if (content) {
+    emitEvent({ type: "message_delta", content });
+  }
+
+  const toolCalls: ToolCall[] = rawToolCalls.map(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (tc: any) => ({
+      id: tc.id,
+      type: "function" as const,
+      function: {
+        name: tc.function.name,
+        arguments: tc.function.arguments,
+      },
+    })
+  );
+
+  return { content, finishReason, toolCalls };
+}
+
+/**
+ * Parse a streaming (SSE) OpenAI chat completion response.
+ * Accumulates deltas and emits message_delta events as chunks arrive.
+ */
+async function parseStreamingResponse(
+  body: ReadableStream<Uint8Array>,
+  emitEvent: (event: StreamEvent) => void
+): Promise<ParsedResponse> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let fullContent = "";
+  let buffer = "";
+  let finishReason: string | null = null;
+  const toolCallAccumulators: Map<number, ToolCallAccumulator> = new Map();
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+
+    // Process complete SSE lines
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed === "data: [DONE]") continue;
+
+      if (trimmed.startsWith("data: ")) {
+        const jsonStr = trimmed.slice(6);
+        try {
+          const chunk = JSON.parse(jsonStr);
+          const delta = chunk.choices?.[0]?.delta;
+          const reason = chunk.choices?.[0]?.finish_reason;
+
+          if (reason) {
+            finishReason = reason;
+          }
+
+          if (delta?.content) {
+            fullContent += delta.content;
+            emitEvent({ type: "message_delta", content: delta.content });
+          }
+
+          // Accumulate tool call chunks
+          if (delta?.tool_calls) {
+            for (const tc of delta.tool_calls) {
+              const index: number = tc.index ?? 0;
+              if (!toolCallAccumulators.has(index)) {
+                toolCallAccumulators.set(index, {
+                  id: tc.id || "",
+                  type: "function",
+                  function: {
+                    name: tc.function?.name || "",
+                    arguments: tc.function?.arguments || "",
+                  },
+                });
+              } else {
+                const acc = toolCallAccumulators.get(index)!;
+                if (tc.id) acc.id = tc.id;
+                if (tc.function?.name) acc.function.name += tc.function.name;
+                if (tc.function?.arguments) acc.function.arguments += tc.function.arguments;
+              }
+            }
+          }
+        } catch {
+          // Skip malformed JSON chunks
+        }
+      }
+    }
+  }
+
+  const toolCalls: ToolCall[] = Array.from(toolCallAccumulators.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([, acc]) => ({
+      id: acc.id,
+      type: "function" as const,
+      function: {
+        name: acc.function.name,
+        arguments: acc.function.arguments,
+      },
+    }));
+
+  return { content: fullContent, finishReason, toolCalls };
+}
+
 /**
  * Main orchestration loop.
  *
  * Calls OpenRouter via Sapiom with chat messages and tool definitions.
  * If the LLM returns tool_calls, executes them, appends results, and loops.
  * Streams SSE events for tool status, results, and message content.
+ *
+ * Handles both streaming (SSE) and non-streaming (JSON) responses from the
+ * upstream API, since the Sapiom payment flow may convert streaming requests
+ * into non-streaming responses.
  */
 export async function orchestrate(
   messages: ChatMessage[],
   sessionId: string | null,
   emitEvent: (event: StreamEvent) => void
 ): Promise<void> {
-  // Build internal message history that includes tool calls and results.
-  // The OpenAI API expects tool results as messages with role "tool",
-  // and assistant messages that triggered tool calls must include the tool_calls field.
   const internalMessages: Array<
     | { role: "system" | "user" | "assistant"; content: string; tool_calls?: ToolCall[] }
     | ToolResultMessage
@@ -95,7 +223,6 @@ export async function orchestrate(
   while (iterations < MAX_ITERATIONS) {
     iterations++;
 
-    // Build the request body for OpenRouter
     const requestBody = {
       model: MODEL,
       messages: internalMessages,
@@ -105,7 +232,7 @@ export async function orchestrate(
 
     let response: Response;
     try {
-      response = await sapiomFetch("openrouter", "/api/v1/chat/completions", {
+      response = await sapiomFetch("openrouter", "/v1/chat/completions", {
         method: "POST",
         body: requestBody,
       });
@@ -132,108 +259,50 @@ export async function orchestrate(
       return;
     }
 
-    // Parse the streaming response (OpenAI SSE format)
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let fullContent = "";
-    let buffer = "";
-    let finishReason: string | null = null;
-    const toolCallAccumulators: Map<number, ToolCallAccumulator> = new Map();
+    // Detect whether we got a streaming (SSE) or non-streaming (JSON) response.
+    // The Sapiom payment flow may return a non-streaming response even when
+    // stream: true was requested.
+    const contentType = response.headers.get("content-type") || "";
+    const isStreaming = contentType.includes("text/event-stream");
 
+    let parsed: ParsedResponse;
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-
-        // Process complete SSE lines
-        const lines = buffer.split("\n");
-        // Keep the last incomplete line in the buffer
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || trimmed === "data: [DONE]") continue;
-
-          if (trimmed.startsWith("data: ")) {
-            const jsonStr = trimmed.slice(6);
-            try {
-              const chunk = JSON.parse(jsonStr);
-              const delta = chunk.choices?.[0]?.delta;
-              const reason = chunk.choices?.[0]?.finish_reason;
-
-              if (reason) {
-                finishReason = reason;
-              }
-
-              if (delta?.content) {
-                fullContent += delta.content;
-                emitEvent({ type: "message_delta", content: delta.content });
-              }
-
-              // Accumulate tool call chunks
-              if (delta?.tool_calls) {
-                for (const tc of delta.tool_calls) {
-                  const index: number = tc.index ?? 0;
-                  if (!toolCallAccumulators.has(index)) {
-                    toolCallAccumulators.set(index, {
-                      id: tc.id || "",
-                      type: "function",
-                      function: {
-                        name: tc.function?.name || "",
-                        arguments: tc.function?.arguments || "",
-                      },
-                    });
-                  } else {
-                    const acc = toolCallAccumulators.get(index)!;
-                    if (tc.id) acc.id = tc.id;
-                    if (tc.function?.name) acc.function.name += tc.function.name;
-                    if (tc.function?.arguments) acc.function.arguments += tc.function.arguments;
-                  }
-                }
-              }
-            } catch {
-              // Skip malformed JSON chunks
-            }
-          }
-        }
+      if (isStreaming) {
+        parsed = await parseStreamingResponse(response.body, emitEvent);
+      } else {
+        // Non-streaming: read full body and parse as JSON
+        const text = await response.text();
+        const data = JSON.parse(text);
+        parsed = parseNonStreamingResponse(data, emitEvent);
       }
     } catch (err) {
       emitEvent({
         type: "error",
-        message: err instanceof Error ? err.message : "Stream reading failed",
+        message: err instanceof Error ? err.message : "Failed to parse AI response",
       });
       return;
     }
 
     // Check if we got tool calls
-    if (finishReason === "tool_calls" && toolCallAccumulators.size > 0) {
-      // Build the ToolCall array from accumulators
-      const toolCalls: ToolCall[] = Array.from(toolCallAccumulators.entries())
-        .sort(([a], [b]) => a - b)
-        .map(([, acc]) => ({
-          id: acc.id,
-          type: "function" as const,
-          function: {
-            name: acc.function.name,
-            arguments: acc.function.arguments,
-          },
-        }));
+    const hasToolCalls =
+      (parsed.finishReason === "tool_calls" || parsed.toolCalls.length > 0) &&
+      parsed.toolCalls.length > 0;
 
-      // Append the assistant message with tool_calls to history
+    if (hasToolCalls) {
+      // Append the assistant message with tool_calls to history.
+      // Use null for content when the assistant only made tool calls,
+      // as some providers reject empty strings.
       internalMessages.push({
         role: "assistant",
-        content: fullContent || "",
-        tool_calls: toolCalls,
-      });
+        content: parsed.content || " ",
+        tool_calls: parsed.toolCalls,
+      } as typeof internalMessages[number]);
 
       // Execute each tool call
-      for (const toolCall of toolCalls) {
+      for (const toolCall of parsed.toolCalls) {
         const executor = TOOL_EXECUTORS[toolCall.function.name];
 
         if (!executor) {
-          // Unknown tool — report error to LLM so it can recover
           const errorMsg = `Unknown tool: ${toolCall.function.name}`;
           emitEvent({
             type: "tool_status",
@@ -296,10 +365,10 @@ export async function orchestrate(
     }
 
     // Normal completion — emit message_complete and check for HTML
-    if (fullContent) {
-      emitEvent({ type: "message_complete", content: fullContent });
+    if (parsed.content) {
+      emitEvent({ type: "message_complete", content: parsed.content });
 
-      const html = extractHTML(fullContent);
+      const html = extractHTML(parsed.content);
       if (html) {
         const css = extractCSS(html);
         emitEvent({ type: "website_ready", html, css, images: [] });

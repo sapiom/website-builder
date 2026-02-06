@@ -10,7 +10,7 @@ This project is itself built using the **sapiom skill** (`/sapiom`) as a core de
 
 ## Tech Stack
 
-- **Framework:** Next.js (App Router) with Edge API routes
+- **Framework:** Next.js (App Router) with Node.js API routes (Edge incompatible with `@sapiom/fetch`)
 - **Styling:** Tailwind CSS
 - **State:** React useState + localStorage (no database)
 - **Streaming:** Server-Sent Events (SSE) for real-time tool status and response chunks
@@ -76,6 +76,24 @@ Phone verification (via Prelude) establishes a session. The sessionId acts as th
 ```
 SAPIOM_API_KEY=     # Single API key for all Sapiom services
 ```
+
+## Sapiom Integration
+
+All Sapiom API calls go through `lib/sapiom.ts` which uses `@sapiom/fetch` to handle x402 payment negotiation. Key things to know:
+
+- **Service URLs:** `https://{service}.services.sapiom.ai{path}` (NOT `api.sapiom.com`)
+- **SDK incompatible with Edge Runtime** — API routes must use `runtime = "nodejs"`
+- **SDK payment retry breaks streaming** — the orchestrator handles both SSE and non-streaming JSON responses
+- **Use `/sapiom` skill** to look up API endpoints and field names before implementing new service calls — don't guess from the design doc, as field names may differ (e.g., Linkup uses `q` not `query`)
+
+Detailed debugging notes and API gotchas are in the Claude auto-memory at `memory/sapiom-integration.md`.
+
+## Recording Integration Notes
+
+When debugging Sapiom API integrations or discovering gotchas (wrong field names, incompatible runtimes, response format surprises, etc.), **record findings** in the Claude auto-memory:
+- Update `memory/sapiom-integration.md` with API-specific gotchas
+- Update `memory/MEMORY.md` with high-level lessons learned
+- This saves future sessions from repeating the same debugging
 
 ## Design Document
 

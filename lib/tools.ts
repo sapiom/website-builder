@@ -41,9 +41,9 @@ async function searchWeb(
     message: `Searching for "${query}"...`,
   });
 
-  const response = await sapiomFetch("linkup", "/api/search", {
+  const response = await sapiomFetch("linkup", "/v1/search", {
     method: "POST",
-    body: { query, num_results: numResults },
+    body: { q: query, depth: "standard", outputType: "sourcedAnswer" },
   });
 
   if (!response.ok) {
