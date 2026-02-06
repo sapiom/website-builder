@@ -8,6 +8,10 @@ const MAX_ITERATIONS = 10;
 const SYSTEM_PROMPT = `You are an expert web developer that builds beautiful, modern single-page websites.
 You have access to tools that help you build better websites:
 - search_web: Search the web for information, design inspiration, or real content to include
+- verify_phone: Send a verification code to establish a session before building
+- check_verification: Verify the code the user enters (requires the verification_request_id from verify_phone)
+
+Before building a website, verify the user's phone number using verify_phone. After sending the code, wait for the user to provide it, then call check_verification with the verification_request_id and the code they provide.
 
 When a user asks you to build a website:
 1. Use search_web to find relevant information about the topic (business details, industry trends, color schemes, etc.)
@@ -339,6 +343,33 @@ export async function orchestrate(
 
         try {
           const result = await executor(args, emitEvent);
+
+          // Check for needs_input pattern — pause the loop so the client
+          // can collect user input (e.g., verification code)
+          if (
+            result &&
+            typeof result === "object" &&
+            "needs_input" in result &&
+            (result as Record<string, unknown>).needs_input
+          ) {
+            emitEvent({
+              type: "tool_status",
+              tool: toolCall.function.name,
+              status: "needs_input",
+              message: (result as Record<string, unknown>).message as string | undefined,
+            });
+
+            // Push the tool result so context is preserved if the client
+            // resumes the conversation with a follow-up message
+            internalMessages.push({
+              role: "tool",
+              tool_call_id: toolCall.id,
+              content: JSON.stringify(result),
+            });
+
+            return; // Exit the loop — client will resume with user input
+          }
+
           internalMessages.push({
             role: "tool",
             tool_call_id: toolCall.id,

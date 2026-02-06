@@ -23,6 +23,48 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "verify_phone",
+      description:
+        "Send a verification code to the user's phone number to establish a session",
+      parameters: {
+        type: "object",
+        properties: {
+          phone_number: {
+            type: "string",
+            description:
+              "Phone number in E.164 format (e.g., +14155551234)",
+          },
+        },
+        required: ["phone_number"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "check_verification",
+      description:
+        "Verify the code the user entered. Returns session_id on success.",
+      parameters: {
+        type: "object",
+        properties: {
+          verification_request_id: {
+            type: "string",
+            description:
+              "The verification request ID returned from verify_phone",
+          },
+          code: {
+            type: "string",
+            description: "6-digit verification code entered by the user",
+          },
+        },
+        required: ["verification_request_id", "code"],
+      },
+    },
+  },
 ];
 
 // ── Tool Executors ──
@@ -68,6 +110,95 @@ async function searchWeb(
   return data;
 }
 
+async function verifyPhone(
+  args: Record<string, unknown>,
+  emitEvent: (event: StreamEvent) => void
+): Promise<unknown> {
+  const phoneNumber = args.phone_number as string;
+
+  emitEvent({
+    type: "tool_status",
+    tool: "verify_phone",
+    status: "running",
+    message: `Sending verification code to ${phoneNumber}...`,
+  });
+
+  const response = await sapiomFetch("prelude", "/verifications", {
+    method: "POST",
+    body: {
+      target: { type: "phone_number", value: phoneNumber },
+    },
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => "Unknown error");
+    throw new Error(
+      `Failed to send verification code (${response.status}): ${errorText}`
+    );
+  }
+
+  const data = await response.json();
+
+  return {
+    needs_input: true,
+    step: "code",
+    verification_request_id: data.id,
+    message: `Enter the verification code sent to ${phoneNumber}`,
+  };
+}
+
+async function checkVerification(
+  args: Record<string, unknown>,
+  emitEvent: (event: StreamEvent) => void
+): Promise<unknown> {
+  const verificationRequestId = args.verification_request_id as string;
+  const code = args.code as string;
+
+  emitEvent({
+    type: "tool_status",
+    tool: "check_verification",
+    status: "running",
+    message: "Checking verification code...",
+  });
+
+  const response = await sapiomFetch("prelude", "/verifications/check", {
+    method: "POST",
+    body: {
+      verificationRequestId,
+      code,
+    },
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => "Unknown error");
+
+    emitEvent({
+      type: "tool_status",
+      tool: "check_verification",
+      status: "error",
+      message: "Invalid verification code, try again",
+    });
+
+    return { error: `Invalid verification code: ${errorText}` };
+  }
+
+  const data = await response.json();
+
+  emitEvent({
+    type: "tool_status",
+    tool: "check_verification",
+    status: "complete",
+    message: "Phone verified successfully",
+  });
+
+  return {
+    sessionId: data.id || verificationRequestId,
+    verified: true,
+  };
+}
+
 export const TOOL_EXECUTORS: Record<string, ToolExecutor> = {
   search_web: searchWeb,
+  verify_phone: verifyPhone,
+  check_verification: checkVerification,
 };
