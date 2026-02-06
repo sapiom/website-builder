@@ -6,6 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Sapiom Website Builder — an AI-powered "Lovable-style" demo where users describe a website in natural language and an LLM orchestrates building it using multiple Sapiom services through a single API key. The demo showcases multi-service orchestration, identity-gated spending via phone verification, and real-time tool status streaming.
 
+This project is itself built using the **sapiom skill** (`/sapiom`) as a core development tool. When implementing Sapiom API integrations (Prelude verification, Linkup search, FAL image generation, OpenRouter inference), use the sapiom skill to look up correct API endpoints, request/response formats, and authentication patterns rather than guessing.
+
 ## Tech Stack
 
 - **Framework:** Next.js (App Router) with Edge API routes
