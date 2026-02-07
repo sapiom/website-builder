@@ -192,8 +192,9 @@ async function checkVerification(
   });
 
   return {
-    sessionId: data.id || verificationRequestId,
+    sessionId: verificationRequestId,
     verified: true,
+    status: data.status,
   };
 }
 
