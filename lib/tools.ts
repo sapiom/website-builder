@@ -65,6 +65,29 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "generate_image",
+      description:
+        "Generate an image for the website (hero image, logo, background, etc.)",
+      parameters: {
+        type: "object",
+        properties: {
+          prompt: {
+            type: "string",
+            description: "Image generation prompt",
+          },
+          aspect_ratio: {
+            type: "string",
+            enum: ["16:9", "1:1", "9:16"],
+            description: "Image aspect ratio (default 16:9)",
+          },
+        },
+        required: ["prompt"],
+      },
+    },
+  },
 ];
 
 // ── Tool Executors ──
@@ -208,8 +231,64 @@ async function checkVerification(
   };
 }
 
+const ASPECT_RATIO_TO_IMAGE_SIZE: Record<string, string> = {
+  "16:9": "landscape_16_9",
+  "1:1": "square_hd",
+  "9:16": "portrait_16_9",
+};
+
+async function generateImage(
+  args: Record<string, unknown>,
+  emitEvent: (event: StreamEvent) => void
+): Promise<unknown> {
+  const prompt = args.prompt as string;
+  const aspectRatio = (args.aspect_ratio as string) ?? "16:9";
+  const imageSize = ASPECT_RATIO_TO_IMAGE_SIZE[aspectRatio] ?? "landscape_16_9";
+
+  emitEvent({
+    type: "tool_status",
+    tool: "generate_image",
+    status: "running",
+    message: "Generating image...",
+  });
+
+  const response = await sapiomFetch("fal", "/v1/run/fal-ai/flux/dev", {
+    method: "POST",
+    body: { prompt, image_size: imageSize, num_images: 1 },
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => "Unknown error");
+    throw new Error(`Image generation failed (${response.status}): ${errorText}`);
+  }
+
+  const data = await response.json();
+  const image = data.images?.[0];
+
+  if (!image?.url) {
+    throw new Error("No image URL returned from generation service");
+  }
+
+  const result = { url: image.url, width: image.width, height: image.height };
+
+  emitEvent({
+    type: "tool_status",
+    tool: "generate_image",
+    status: "complete",
+  });
+
+  emitEvent({
+    type: "tool_result",
+    tool: "generate_image",
+    result,
+  });
+
+  return result;
+}
+
 export const TOOL_EXECUTORS: Record<string, ToolExecutor> = {
   search_web: searchWeb,
   verify_phone: verifyPhone,
   check_verification: checkVerification,
+  generate_image: generateImage,
 };

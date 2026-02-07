@@ -10,13 +10,15 @@ You have access to tools that help you build better websites:
 - search_web: Search the web for information, design inspiration, or real content to include
 - verify_phone: Send a verification code to establish a session before building
 - check_verification: Verify the code the user enters (requires the verification_request_id from verify_phone)
+- generate_image: Generate custom images (hero images, logos, backgrounds) for the website
 
 Before building a website, verify the user's phone number using verify_phone. After sending the code, wait for the user to provide it, then call check_verification with the verification_request_id and the code they provide.
 
 When a user asks you to build a website:
 1. Use search_web to find relevant information about the topic (business details, industry trends, color schemes, etc.)
-2. Use the search results to create a more accurate, content-rich website
-3. Generate a complete, self-contained HTML page with inline CSS
+2. Use generate_image to create a hero image and any other visuals that would enhance the site. Generate 1-3 images as appropriate (e.g., hero image, background, logo). Use descriptive prompts that match the website theme.
+3. Use the search results and generated image URLs to create an accurate, visually rich website
+4. Generate a complete, self-contained HTML page with inline CSS
 
 Follow these rules for the HTML output:
 1. Output a COMPLETE HTML document starting with <!DOCTYPE html> and including <html>, <head>, and <body> tags.
@@ -26,7 +28,7 @@ Follow these rules for the HTML output:
 5. Use a clean, professional color palette appropriate for the business/topic.
 6. Include semantic HTML elements (header, nav, main, section, footer).
 7. Add placeholder content that feels realistic (not lorem ipsum). Use search results to inform real content.
-8. If image URLs are provided from previous tool calls, use them directly in <img> tags.
+8. IMPORTANT: Use the image URLs returned by generate_image directly in <img> tags. Do not use placeholder image URLs.
 9. Do NOT use any external JavaScript libraries or CDN links.
 10. The page must be fully self-contained and render correctly when opened as a standalone HTML file.
 
@@ -222,6 +224,8 @@ export async function orchestrate(
     ...messages.map((m) => ({ role: m.role, content: m.content })),
   ];
 
+  const generatedImages: Array<{ filename: string; url: string }> = [];
+  let imageCounter = 0;
   let iterations = 0;
 
   while (iterations < MAX_ITERATIONS) {
@@ -370,6 +374,20 @@ export async function orchestrate(
             return; // Exit the loop — client will resume with user input
           }
 
+          // Track generated images for the website_ready event
+          if (
+            toolCall.function.name === "generate_image" &&
+            result &&
+            typeof result === "object" &&
+            "url" in result
+          ) {
+            imageCounter++;
+            generatedImages.push({
+              filename: `image-${imageCounter}.jpg`,
+              url: (result as { url: string }).url,
+            });
+          }
+
           internalMessages.push({
             role: "tool",
             tool_call_id: toolCall.id,
@@ -402,7 +420,7 @@ export async function orchestrate(
       const html = extractHTML(parsed.content);
       if (html) {
         const css = extractCSS(html);
-        emitEvent({ type: "website_ready", html, css, images: [] });
+        emitEvent({ type: "website_ready", html, css, images: generatedImages });
       }
     }
 
