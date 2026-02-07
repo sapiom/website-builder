@@ -1,7 +1,7 @@
 // ── Data Models ──
 
 export type StreamEvent =
-  | { type: "tool_status"; tool: string; status: "running" | "complete" | "error" | "needs_input"; message?: string }
+  | { type: "tool_status"; tool: string; callId?: string; status: "running" | "complete" | "error" | "needs_input"; message?: string }
   | { type: "tool_result"; tool: string; result: unknown }
   | { type: "website_ready"; html: string; css: string; images: Array<{ filename: string; url: string }> }
   | { type: "message_delta"; content: string }
@@ -47,7 +47,7 @@ export interface StoredSite {
 
 export type VerificationState =
   | { step: "phone" }
-  | { step: "code"; phoneNumber: string }
+  | { step: "code"; phoneNumber: string; verificationRequestId: string }
   | { step: "verified"; sessionId: string };
 
 // ── Component Props ──
@@ -59,6 +59,8 @@ export interface ChatPanelProps {
   isLoading: boolean;
   verificationState: VerificationState | null;
   onVerificationInput: (input: string) => void;
+  error: { message: string } | null;
+  onRetry: () => void;
 }
 
 export interface PreviewPanelProps {
@@ -90,7 +92,12 @@ export interface ToolDefinition {
   };
 }
 
+export interface ToolContext {
+  agentName?: string;
+}
+
 export type ToolExecutor = (
   args: Record<string, unknown>,
-  emitEvent: (event: StreamEvent) => void
+  emitEvent: (event: StreamEvent) => void,
+  context?: ToolContext
 ) => Promise<unknown>;

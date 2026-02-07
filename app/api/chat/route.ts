@@ -7,7 +7,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
-  let body: { messages?: unknown; sessionId?: unknown };
+  let body: { messages?: unknown; sessionId?: unknown; phoneNumber?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -17,7 +17,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const { messages, sessionId } = body;
+  const { messages, sessionId, phoneNumber } = body;
 
   if (!Array.isArray(messages) || messages.length === 0) {
     return new Response(
@@ -44,11 +44,12 @@ export async function POST(req: NextRequest) {
 
   const validatedMessages = messages as ChatMessage[];
   const validatedSessionId = typeof sessionId === "string" ? sessionId : null;
+  const validatedPhoneNumber = typeof phoneNumber === "string" ? phoneNumber : null;
 
   const { stream, emit, close } = createSSEStream();
 
   // Run orchestration in background — don't await, let it stream
-  orchestrate(validatedMessages, validatedSessionId, emit)
+  orchestrate(validatedMessages, validatedSessionId, emit, validatedPhoneNumber)
     .then(() => close())
     .catch((err) => {
       emit({

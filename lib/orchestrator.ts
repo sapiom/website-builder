@@ -5,14 +5,28 @@ import { TOOL_DEFINITIONS, TOOL_EXECUTORS } from "./tools";
 const MODEL = "anthropic/claude-sonnet-4.5";
 const MAX_ITERATIONS = 10;
 
-const SYSTEM_PROMPT = `You are an expert web developer that builds beautiful, modern single-page websites.
+/**
+ * Map raw error status/message into a user-friendly string.
+ */
+function friendlyError(status: number | null, rawMessage: string): string {
+  if (status !== null) {
+    if (status === 429) return "Too many requests. Please wait a moment and try again.";
+    if (status === 402) return "Payment authorization failed. Please try again.";
+    if (status >= 500) return "The AI service is temporarily unavailable. Please try again.";
+  }
+  const lower = rawMessage.toLowerCase();
+  if (lower.includes("fetch") || lower.includes("network") || lower.includes("econnrefused") || lower.includes("enotfound")) {
+    return "Could not reach the server. Check your connection and try again.";
+  }
+  return "Something went wrong. Please try again.";
+}
+
+const VERIFICATION_TOOLS = new Set(["request_phone_number", "verify_phone", "check_verification"]);
+
+const SYSTEM_PROMPT_BASE = `You are an expert web developer that builds beautiful, modern single-page websites.
 You have access to tools that help you build better websites:
 - search_web: Search the web for information, design inspiration, or real content to include
-- verify_phone: Send a verification code to establish a session before building
-- check_verification: Verify the code the user enters (requires the verification_request_id from verify_phone)
 - generate_image: Generate custom images (hero images, logos, backgrounds) for the website
-
-Before building a website, verify the user's phone number using verify_phone. After sending the code, wait for the user to provide it, then call check_verification with the verification_request_id and the code they provide.
 
 When a user asks you to build a website:
 1. Use search_web ONE TIME with a single, well-crafted query to find relevant information about the topic. Do NOT search multiple times — one search is enough.
@@ -33,6 +47,14 @@ Follow these rules for the HTML output:
 10. The page must be fully self-contained and render correctly when opened as a standalone HTML file.
 
 When generating the website, output ONLY the HTML code. Do not wrap it in markdown code fences. Do not include explanatory text before or after the HTML.`;
+
+const VERIFICATION_INSTRUCTIONS = `
+You also have verification tools:
+- request_phone_number: Show a phone number input form to the user — call this first to collect their number
+- verify_phone: Send a verification code to establish a session before building
+- check_verification: Verify the code the user enters (requires the verification_request_id from verify_phone)
+
+Before building a website, verify the user's phone number. First call request_phone_number to prompt the user for their number, then wait for them to provide it. Once you have the number, call verify_phone to send a code. After sending the code, wait for the user to provide it, then call check_verification with the verification_request_id and the code they provide.`;
 
 /**
  * Extract HTML content from the LLM response.
@@ -214,13 +236,22 @@ async function parseStreamingResponse(
 export async function orchestrate(
   messages: ChatMessage[],
   sessionId: string | null,
-  emitEvent: (event: StreamEvent) => void
+  emitEvent: (event: StreamEvent) => void,
+  phoneNumber?: string | null
 ): Promise<void> {
+  const isVerified = !!sessionId;
+  const systemPrompt = isVerified
+    ? SYSTEM_PROMPT_BASE
+    : SYSTEM_PROMPT_BASE + VERIFICATION_INSTRUCTIONS;
+  const tools = isVerified
+    ? TOOL_DEFINITIONS.filter((t) => !VERIFICATION_TOOLS.has(t.function.name))
+    : TOOL_DEFINITIONS;
+
   const internalMessages: Array<
     | { role: "system" | "user" | "assistant"; content: string; tool_calls?: ToolCall[] }
     | ToolResultMessage
   > = [
-    { role: "system", content: SYSTEM_PROMPT },
+    { role: "system", content: systemPrompt },
     ...messages.map((m) => ({ role: m.role, content: m.content })),
   ];
 
@@ -236,34 +267,55 @@ export async function orchestrate(
       messages: internalMessages,
       stream: true,
       max_tokens: 16000,
-      tools: TOOL_DEFINITIONS,
+      tools,
     };
 
-    let response: Response;
-    try {
-      response = await sapiomFetch("openrouter", "/v1/chat/completions", {
-        method: "POST",
-        body: requestBody,
-      });
-    } catch (err) {
+    let response: Response | null = null;
+    const LLM_MAX_ATTEMPTS = 3;
+    for (let attempt = 0; attempt < LLM_MAX_ATTEMPTS; attempt++) {
+      const backoffMs = attempt === 1 ? 1000 : 2000;
+      try {
+        response = await sapiomFetch("openrouter", "/v1/chat/completions", {
+          method: "POST",
+          body: requestBody,
+          agentName: phoneNumber || undefined,
+        });
+      } catch (err) {
+        if (attempt < LLM_MAX_ATTEMPTS - 1) {
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
+        const raw = err instanceof Error ? err.message : "Failed to reach AI service";
+        emitEvent({
+          type: "error",
+          message: friendlyError(null, raw),
+        });
+        return;
+      }
+
+      // Retry on 5xx server errors
+      if (response.status >= 500 && attempt < LLM_MAX_ATTEMPTS - 1) {
+        await response.text().catch(() => {}); // drain body
+        await new Promise((r) => setTimeout(r, backoffMs));
+        continue;
+      }
+      break;
+    }
+
+    // After the retry loop, response is guaranteed non-null
+    const res = response!;
+
+    if (!res.ok) {
+      const errorText = await res.text().catch(() => "Unknown error");
       emitEvent({
         type: "error",
-        message: err instanceof Error ? err.message : "Failed to reach AI service",
+        message: friendlyError(res.status, errorText),
+        code: String(res.status),
       });
       return;
     }
 
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => "Unknown error");
-      emitEvent({
-        type: "error",
-        message: `AI service returned ${response.status}: ${errorText}`,
-        code: String(response.status),
-      });
-      return;
-    }
-
-    if (!response.body) {
+    if (!res.body) {
       emitEvent({ type: "error", message: "No response body from AI service" });
       return;
     }
@@ -271,23 +323,24 @@ export async function orchestrate(
     // Detect whether we got a streaming (SSE) or non-streaming (JSON) response.
     // The Sapiom payment flow may return a non-streaming response even when
     // stream: true was requested.
-    const contentType = response.headers.get("content-type") || "";
+    const contentType = res.headers.get("content-type") || "";
     const isStreaming = contentType.includes("text/event-stream");
 
     let parsed: ParsedResponse;
     try {
       if (isStreaming) {
-        parsed = await parseStreamingResponse(response.body, emitEvent);
+        parsed = await parseStreamingResponse(res.body, emitEvent);
       } else {
         // Non-streaming: read full body and parse as JSON
-        const text = await response.text();
+        const text = await res.text();
         const data = JSON.parse(text);
         parsed = parseNonStreamingResponse(data, emitEvent);
       }
     } catch (err) {
+      const raw = err instanceof Error ? err.message : "Failed to parse AI response";
       emitEvent({
         type: "error",
-        message: err instanceof Error ? err.message : "Failed to parse AI response",
+        message: friendlyError(null, raw),
       });
       return;
     }
@@ -309,11 +362,20 @@ export async function orchestrate(
 
       // Execute each tool call
       for (const toolCall of parsed.toolCalls) {
+        // Wrap emitEvent to inject callId for tool_status events
+        const toolEmit = (event: StreamEvent) => {
+          if (event.type === "tool_status" || event.type === "tool_result") {
+            emitEvent({ ...event, callId: toolCall.id } as StreamEvent);
+          } else {
+            emitEvent(event);
+          }
+        };
+
         const executor = TOOL_EXECUTORS[toolCall.function.name];
 
         if (!executor) {
           const errorMsg = `Unknown tool: ${toolCall.function.name}`;
-          emitEvent({
+          toolEmit({
             type: "tool_status",
             tool: toolCall.function.name,
             status: "error",
@@ -329,10 +391,11 @@ export async function orchestrate(
 
         let args: Record<string, unknown>;
         try {
-          args = JSON.parse(toolCall.function.arguments);
+          const rawArgs = toolCall.function.arguments.trim();
+          args = rawArgs ? JSON.parse(rawArgs) : {};
         } catch {
           const errorMsg = `Failed to parse arguments for ${toolCall.function.name}`;
-          emitEvent({
+          toolEmit({
             type: "tool_status",
             tool: toolCall.function.name,
             status: "error",
@@ -346,9 +409,45 @@ export async function orchestrate(
           continue;
         }
 
-        try {
-          const result = await executor(args, emitEvent);
+        // Retry tool execution once on transient failures
+        let result: unknown;
+        let toolFailed = false;
+        for (let toolAttempt = 0; toolAttempt < 2; toolAttempt++) {
+          try {
+            result = await executor(args, toolEmit, { agentName: phoneNumber || undefined });
+            toolFailed = false;
+            break;
+          } catch (err) {
+            if (toolAttempt === 0) {
+              // Emit retrying status and wait before second attempt
+              toolEmit({
+                type: "tool_status",
+                tool: toolCall.function.name,
+                status: "running",
+                message: "Retrying...",
+              });
+              await new Promise((r) => setTimeout(r, 1000));
+              continue;
+            }
+            toolFailed = true;
+            const errorMsg = err instanceof Error ? err.message : "Tool execution failed";
+            toolEmit({
+              type: "tool_status",
+              tool: toolCall.function.name,
+              status: "error",
+              message: errorMsg,
+            });
+            internalMessages.push({
+              role: "tool",
+              tool_call_id: toolCall.id,
+              content: JSON.stringify({ error: errorMsg }),
+            });
+          }
+        }
 
+        if (toolFailed) continue;
+
+        {
           // Check for needs_input pattern — pause the loop so the client
           // can collect user input (e.g., verification code)
           if (
@@ -357,7 +456,7 @@ export async function orchestrate(
             "needs_input" in result &&
             (result as Record<string, unknown>).needs_input
           ) {
-            emitEvent({
+            toolEmit({
               type: "tool_status",
               tool: toolCall.function.name,
               status: "needs_input",
@@ -394,21 +493,16 @@ export async function orchestrate(
             tool_call_id: toolCall.id,
             content: JSON.stringify(result),
           });
-        } catch (err) {
-          const errorMsg = err instanceof Error ? err.message : "Tool execution failed";
-          emitEvent({
-            type: "tool_status",
-            tool: toolCall.function.name,
-            status: "error",
-            message: errorMsg,
-          });
-          internalMessages.push({
-            role: "tool",
-            tool_call_id: toolCall.id,
-            content: JSON.stringify({ error: errorMsg }),
-          });
         }
       }
+
+      // Emit a "building" status before looping back to the LLM
+      emitEvent({
+        type: "tool_status",
+        tool: "build_website",
+        status: "running",
+        message: "Building your website...",
+      });
 
       // Loop back — let the LLM process tool results
       continue;

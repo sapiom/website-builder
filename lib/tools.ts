@@ -1,4 +1,4 @@
-import type { ToolDefinition, ToolExecutor, StreamEvent } from "@/types";
+import type { ToolDefinition, ToolExecutor, ToolContext, StreamEvent } from "@/types";
 import { sapiomFetch } from "./sapiom";
 
 // ── Tool Definitions (OpenAI function-calling format) ──
@@ -20,6 +20,19 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
         },
         required: ["query"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "request_phone_number",
+      description:
+        "Prompt the user to enter their phone number for verification. Call this before verify_phone to collect the number.",
+      parameters: {
+        type: "object",
+        properties: {},
+        required: [],
       },
     },
   },
@@ -94,7 +107,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
 
 async function searchWeb(
   args: Record<string, unknown>,
-  emitEvent: (event: StreamEvent) => void
+  emitEvent: (event: StreamEvent) => void,
+  context?: ToolContext
 ): Promise<unknown> {
   const query = args.query as string;
   const numResults = (args.num_results as number) ?? 5;
@@ -109,6 +123,7 @@ async function searchWeb(
   const response = await sapiomFetch("linkup", "/v1/search", {
     method: "POST",
     body: { q: query, depth: "standard", outputType: "sourcedAnswer" },
+    agentName: context?.agentName,
   });
 
   if (!response.ok) {
@@ -146,9 +161,29 @@ async function searchWeb(
   return truncated;
 }
 
+async function requestPhoneNumber(
+  _args: Record<string, unknown>,
+  emitEvent: (event: StreamEvent) => void,
+  _context?: ToolContext
+): Promise<unknown> {
+  emitEvent({
+    type: "tool_status",
+    tool: "request_phone_number",
+    status: "needs_input",
+    message: "Please enter your phone number",
+  });
+
+  return {
+    needs_input: true,
+    step: "phone",
+    message: "Please enter your phone number to get started",
+  };
+}
+
 async function verifyPhone(
   args: Record<string, unknown>,
-  emitEvent: (event: StreamEvent) => void
+  emitEvent: (event: StreamEvent) => void,
+  context?: ToolContext
 ): Promise<unknown> {
   const phoneNumber = args.phone_number as string;
 
@@ -164,6 +199,7 @@ async function verifyPhone(
     body: {
       target: { type: "phone_number", value: phoneNumber },
     },
+    agentName: context?.agentName,
   });
 
   if (!response.ok) {
@@ -175,6 +211,12 @@ async function verifyPhone(
 
   const data = await response.json();
 
+  emitEvent({
+    type: "tool_result",
+    tool: "verify_phone",
+    result: { verification_request_id: data.id },
+  });
+
   return {
     needs_input: true,
     step: "code",
@@ -185,7 +227,8 @@ async function verifyPhone(
 
 async function checkVerification(
   args: Record<string, unknown>,
-  emitEvent: (event: StreamEvent) => void
+  emitEvent: (event: StreamEvent) => void,
+  context?: ToolContext
 ): Promise<unknown> {
   const verificationRequestId = args.verification_request_id as string;
   const code = args.code as string;
@@ -203,6 +246,7 @@ async function checkVerification(
       verificationRequestId,
       code,
     },
+    agentName: context?.agentName,
   });
 
   if (!response.ok) {
@@ -260,7 +304,8 @@ const ASPECT_RATIO_TO_IMAGE_SIZE: Record<string, string> = {
 
 async function generateImage(
   args: Record<string, unknown>,
-  emitEvent: (event: StreamEvent) => void
+  emitEvent: (event: StreamEvent) => void,
+  context?: ToolContext
 ): Promise<unknown> {
   const prompt = args.prompt as string;
   const aspectRatio = (args.aspect_ratio as string) ?? "16:9";
@@ -276,6 +321,7 @@ async function generateImage(
   const response = await sapiomFetch("fal", "/v1/run/fal-ai/flux/dev", {
     method: "POST",
     body: { prompt, image_size: imageSize, num_images: 1 },
+    agentName: context?.agentName,
   });
 
   if (!response.ok) {
@@ -309,6 +355,7 @@ async function generateImage(
 
 export const TOOL_EXECUTORS: Record<string, ToolExecutor> = {
   search_web: searchWeb,
+  request_phone_number: requestPhoneNumber,
   verify_phone: verifyPhone,
   check_verification: checkVerification,
   generate_image: generateImage,

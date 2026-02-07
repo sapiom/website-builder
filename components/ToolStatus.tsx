@@ -2,27 +2,43 @@ import type { ToolStatusProps } from "@/types";
 
 const TOOL_DISPLAY: Record<
   string,
-  { running: string; complete: string; icon: string }
+  { running: string; complete: string; error: string; icon: string }
 > = {
   search_web: {
     running: "Searching the web",
     complete: "Search complete",
+    error: "Search failed",
     icon: "\uD83D\uDD0D",
   },
   generate_image: {
     running: "Generating image",
     complete: "Image generated",
+    error: "Image generation failed",
     icon: "\uD83C\uDFA8",
   },
   verify_phone: {
     running: "Sending verification code",
     complete: "Code sent",
+    error: "Failed to send code",
     icon: "\uD83D\uDCF1",
   },
   check_verification: {
     running: "Checking verification code",
     complete: "Verified",
+    error: "Verification failed",
     icon: "\u2705",
+  },
+  request_phone_number: {
+    running: "Requesting phone number",
+    complete: "Phone number received",
+    error: "Request failed",
+    icon: "\uD83D\uDCF1",
+  },
+  build_website: {
+    running: "Building your website",
+    complete: "Website built",
+    error: "Build failed",
+    icon: "\uD83D\uDEE0\uFE0F",
   },
 };
 
@@ -31,6 +47,7 @@ function getDisplayText(tool: string, status: ToolStatusProps["status"]): string
   if (!info) return tool;
   if (status === "running") return info.running;
   if (status === "complete") return info.complete;
+  if (status === "error") return info.error;
   return info.running;
 }
 
@@ -56,6 +73,9 @@ export default function ToolStatus({ tool, status, message }: ToolStatusProps) {
         <span className="text-yellow-500">&#9679;</span>
       )}
       <span className="font-medium">{displayText}</span>
+      {message && status === "running" && (
+        <span className="text-gray-400">&mdash; {message}</span>
+      )}
       {message && status === "error" && (
         <span className="text-red-400">&mdash; {message}</span>
       )}

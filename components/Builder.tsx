@@ -23,6 +23,7 @@ export default function Builder() {
   const [verificationState, setVerificationState] =
     useState<VerificationState | null>(null);
   const [session, setSessionState] = useState<StoredSession | null>(null);
+  const [error, setError] = useState<{ message: string } | null>(null);
 
   // Use ref to always have latest messages in the async SSE handler
   const messagesRef = useRef(messages);
@@ -35,17 +36,34 @@ export default function Builder() {
   // Ref to track phone number during verification flow
   const pendingPhoneRef = useRef<string | null>(null);
 
+  // Ref to track verification request ID across SSE events
+  const verificationRequestIdRef = useRef<string | null>(null);
+
+  // Auto-retry tracking
+  const retryCountRef = useRef(0);
+  const lastUserMessageRef = useRef<string | null>(null);
+
   // Restore session from localStorage on mount
   useEffect(() => {
     const stored = getSession();
     if (stored) {
       setSessionState(stored);
+      setVerificationState({ step: "verified", sessionId: stored.sessionId });
     }
   }, []);
 
-  const handleSendMessage = useCallback(async (content: string) => {
+  const handleSendMessage = useCallback(async (content: string, isRetry = false) => {
+    setError(null);
+    if (!isRetry) {
+      retryCountRef.current = 0;
+      lastUserMessageRef.current = content;
+    }
+
     const userMessage: ChatMessage = { role: "user", content };
-    const updatedMessages = [...messagesRef.current, userMessage];
+    // On retry, don't re-add the user message — it's already in the list
+    const updatedMessages = isRetry
+      ? messagesRef.current
+      : [...messagesRef.current, userMessage];
 
     setMessages(updatedMessages);
     setIsLoading(true);
@@ -56,47 +74,32 @@ export default function Builder() {
     setMessages([...updatedMessages, assistantMessage]);
 
     try {
+      // Filter out assistant messages with empty content — these are
+      // leftover placeholders from needs_input pauses that OpenRouter rejects.
+      const cleanedMessages = updatedMessages.filter(
+        (m) => !(m.role === "assistant" && m.content === "")
+      );
+
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          messages: updatedMessages,
+          messages: cleanedMessages,
           sessionId: sessionRef.current,
+          phoneNumber: session?.phoneNumber || undefined,
         }),
       });
 
-      if (!response.ok) {
-        const errorText = await response.text();
-        let errorMessage = "Something went wrong";
-        try {
-          const errorJson = JSON.parse(errorText);
-          errorMessage = errorJson.error || errorMessage;
-        } catch {
-          errorMessage = errorText || errorMessage;
-        }
-        setMessages((prev) => {
-          const next = [...prev];
-          next[next.length - 1] = {
-            role: "assistant",
-            content: `Error: ${errorMessage}`,
-          };
-          return next;
-        });
-        setIsLoading(false);
-        return;
-      }
-
-      if (!response.body) {
-        setMessages((prev) => {
-          const next = [...prev];
-          next[next.length - 1] = {
-            role: "assistant",
-            content: "Error: No response body",
-          };
-          return next;
-        });
-        setIsLoading(false);
-        return;
+      if (!response.ok || !response.body) {
+        const errorMessage = !response.ok
+          ? await response.text().then(
+              (t) => { try { return JSON.parse(t).error || t; } catch { return t || "Something went wrong"; } },
+              () => "Something went wrong"
+            )
+          : "No response body";
+        // Remove empty assistant placeholder
+        setMessages((prev) => prev.filter((m, i) => !(i === prev.length - 1 && m.role === "assistant" && m.content === "")));
+        throw new Error(errorMessage);
       }
 
       const reader = response.body.getReader();
@@ -140,6 +143,7 @@ export default function Builder() {
               break;
 
             case "message_complete":
+              retryCountRef.current = 0;
               setMessages((prev) => {
                 const next = [...prev];
                 const last = next[next.length - 1];
@@ -154,20 +158,40 @@ export default function Builder() {
               break;
 
             case "website_ready":
+              retryCountRef.current = 0;
               setCurrentHtml(event.html);
               setCurrentCss(event.css);
               setCurrentImages(event.images);
+              // Replace the raw HTML in the assistant message with a short note
+              setMessages((prev) => {
+                const next = [...prev];
+                const last = next[next.length - 1];
+                if (last.role === "assistant") {
+                  const stripped = last.content.replace(/<!DOCTYPE html[\s\S]*<\/html>/i, "").trim();
+                  next[next.length - 1] = {
+                    ...last,
+                    content: stripped || "Your website is ready! Check the preview panel.",
+                  };
+                }
+                return next;
+              });
               break;
 
             case "tool_status":
               setToolStatuses((prev) => {
                 const next = new Map(prev);
-                next.set(event.tool, event);
+                const key = (event as { callId?: string }).callId ?? event.tool;
+                next.set(key, event);
                 return next;
               });
 
               // Handle verification flow state transitions
               if (
+                event.tool === "request_phone_number" &&
+                event.status === "needs_input"
+              ) {
+                setVerificationState({ step: "phone" });
+              } else if (
                 event.tool === "verify_phone" &&
                 event.status === "needs_input"
               ) {
@@ -177,7 +201,11 @@ export default function Builder() {
                   /(\+\d[\d\s-]{7,})/
                 );
                 const phone = phoneMatch?.[1] ?? pendingPhoneRef.current ?? "";
-                setVerificationState({ step: "code", phoneNumber: phone });
+                setVerificationState({
+                  step: "code",
+                  phoneNumber: phone,
+                  verificationRequestId: verificationRequestIdRef.current ?? "",
+                });
               } else if (
                 event.tool === "check_verification" &&
                 event.status === "error"
@@ -191,6 +219,14 @@ export default function Builder() {
               break;
 
             case "tool_result": {
+              // Capture verification_request_id from verify_phone
+              if (event.tool === "verify_phone") {
+                const vrResult = event.result as { verification_request_id?: string } | null;
+                if (vrResult?.verification_request_id) {
+                  verificationRequestIdRef.current = vrResult.verification_request_id;
+                }
+              }
+
               // Check for check_verification success to persist session
               const result = event.result as
                 | { sessionId?: string; verified?: boolean }
@@ -217,48 +253,42 @@ export default function Builder() {
               break;
             }
 
-            case "error":
-              setMessages((prev) => {
-                const next = [...prev];
-                const last = next[next.length - 1];
-                if (last.role === "assistant" && last.content === "") {
-                  next[next.length - 1] = {
-                    ...last,
-                    content: `Error: ${event.message}`,
-                  };
-                } else {
-                  next.push({
-                    role: "assistant",
-                    content: `Error: ${event.message}`,
-                  });
-                }
-                return next;
-              });
-              break;
+            case "error": {
+              // Remove empty assistant placeholder
+              setMessages((prev) => prev.filter((m, i) => !(i === prev.length - 1 && m.role === "assistant" && m.content === "")));
+              throw new Error(event.message);
+            }
           }
         }
       }
     } catch (err) {
-      setMessages((prev) => {
-        const next = [...prev];
-        const last = next[next.length - 1];
-        if (last?.role === "assistant" && last.content === "") {
-          next[next.length - 1] = {
-            ...last,
-            content: `Error: ${err instanceof Error ? err.message : "Network error"}`,
-          };
-        } else {
-          next.push({
-            role: "assistant",
-            content: `Error: ${err instanceof Error ? err.message : "Network error"}`,
-          });
-        }
-        return next;
-      });
-    } finally {
+      const errorMsg = err instanceof Error ? err.message : "Something went wrong. Please try again.";
+      // Remove empty assistant placeholder if still present
+      setMessages((prev) => prev.filter((m, i) => !(i === prev.length - 1 && m.role === "assistant" && m.content === "")));
+
+      if (retryCountRef.current < 2 && lastUserMessageRef.current) {
+        // Auto-retry: increment count, wait, and re-send
+        retryCountRef.current++;
+        setIsLoading(false);
+        await new Promise((r) => setTimeout(r, 1000 + retryCountRef.current * 500));
+        handleSendMessage(lastUserMessageRef.current, true);
+        return;
+      }
+      // Retries exhausted — show error banner
+      setError({ message: errorMsg });
       setIsLoading(false);
+      return;
     }
+    setIsLoading(false);
   }, [verificationState]);
+
+  const handleRetry = useCallback(() => {
+    if (lastUserMessageRef.current) {
+      retryCountRef.current = 0;
+      setError(null);
+      handleSendMessage(lastUserMessageRef.current, true);
+    }
+  }, [handleSendMessage]);
 
   const handleVerificationInput = useCallback(
     (input: string) => {
@@ -269,9 +299,9 @@ export default function Builder() {
           `My phone number is ${input}, please send a verification code.`
         );
       } else if (verificationState?.step === "code") {
-        // User submitted a verification code — send as message
+        // User submitted a verification code — send as message with request ID
         handleSendMessage(
-          `My verification code is ${input}`
+          `My verification code is ${input}. The verification request ID is ${verificationState.verificationRequestId}.`
         );
       }
     },
@@ -290,6 +320,8 @@ export default function Builder() {
             isLoading={isLoading}
             verificationState={verificationState}
             onVerificationInput={handleVerificationInput}
+            error={error}
+            onRetry={handleRetry}
           />
         </div>
         <div className="flex w-1/2 flex-col">
