@@ -184,6 +184,17 @@ async function checkVerification(
 
   const data = await response.json();
 
+  if (data.status !== "success") {
+    emitEvent({
+      type: "tool_status",
+      tool: "check_verification",
+      status: "error",
+      message: "Invalid verification code, try again",
+    });
+
+    return { error: "Invalid verification code" };
+  }
+
   emitEvent({
     type: "tool_status",
     tool: "check_verification",
@@ -192,9 +203,8 @@ async function checkVerification(
   });
 
   return {
-    sessionId: verificationRequestId,
+    sessionId: data.id,
     verified: true,
-    status: data.status,
   };
 }
 
