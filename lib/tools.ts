@@ -195,6 +195,11 @@ async function checkVerification(
     return { error: "Invalid verification code" };
   }
 
+  const result = {
+    sessionId: data.id,
+    verified: true,
+  };
+
   emitEvent({
     type: "tool_status",
     tool: "check_verification",
@@ -202,10 +207,13 @@ async function checkVerification(
     message: "Phone verified successfully",
   });
 
-  return {
-    sessionId: data.id,
-    verified: true,
-  };
+  emitEvent({
+    type: "tool_result",
+    tool: "check_verification",
+    result,
+  });
+
+  return result;
 }
 
 export const TOOL_EXECUTORS: Record<string, ToolExecutor> = {
