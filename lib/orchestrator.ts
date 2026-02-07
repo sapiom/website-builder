@@ -6,19 +6,19 @@ const MODEL = "anthropic/claude-sonnet-4.5";
 const MAX_ITERATIONS = 10;
 
 /**
- * Map raw error status/message into a user-friendly string.
+ * Map raw error status/message into a user-friendly string and error code.
  */
-function friendlyError(status: number | null, rawMessage: string): string {
+function friendlyError(status: number | null, rawMessage: string): { message: string; code?: string } {
   if (status !== null) {
-    if (status === 429) return "Too many requests. Please wait a moment and try again.";
-    if (status === 402) return "Payment authorization failed. Please try again.";
-    if (status >= 500) return "The AI service is temporarily unavailable. Please try again.";
+    if (status === 429) return { message: "Too many requests. Please wait a moment and try again.", code: "rate_limit" };
+    if (status === 402 || status === 403) return { message: "Session spending limit reached. View your usage in the Sapiom dashboard.", code: "spending_limit" };
+    if (status >= 500) return { message: "The AI service is temporarily unavailable. Please try again.", code: "service_unavailable" };
   }
   const lower = rawMessage.toLowerCase();
   if (lower.includes("fetch") || lower.includes("network") || lower.includes("econnrefused") || lower.includes("enotfound")) {
-    return "Could not reach the server. Check your connection and try again.";
+    return { message: "Could not reach the server. Check your connection and try again.", code: "network_error" };
   }
-  return "Something went wrong. Please try again.";
+  return { message: "Something went wrong. Please try again." };
 }
 
 const VERIFICATION_TOOLS = new Set(["request_phone_number", "verify_phone", "check_verification"]);
@@ -286,9 +286,11 @@ export async function orchestrate(
           continue;
         }
         const raw = err instanceof Error ? err.message : "Failed to reach AI service";
+        const friendly = friendlyError(null, raw);
         emitEvent({
           type: "error",
-          message: friendlyError(null, raw),
+          message: friendly.message,
+          code: friendly.code,
         });
         return;
       }
@@ -307,10 +309,11 @@ export async function orchestrate(
 
     if (!res.ok) {
       const errorText = await res.text().catch(() => "Unknown error");
+      const friendly = friendlyError(res.status, errorText);
       emitEvent({
         type: "error",
-        message: friendlyError(res.status, errorText),
-        code: String(res.status),
+        message: friendly.message,
+        code: friendly.code,
       });
       return;
     }
@@ -338,9 +341,11 @@ export async function orchestrate(
       }
     } catch (err) {
       const raw = err instanceof Error ? err.message : "Failed to parse AI response";
+      const friendly = friendlyError(null, raw);
       emitEvent({
         type: "error",
-        message: friendlyError(null, raw),
+        message: friendly.message,
+        code: friendly.code,
       });
       return;
     }
@@ -418,6 +423,17 @@ export async function orchestrate(
             toolFailed = false;
             break;
           } catch (err) {
+            const errorMsg = err instanceof Error ? err.message : "Tool execution failed";
+
+            // Detect spending limit / rate limit from tool errors (don't retry these)
+            const statusMatch = errorMsg.match(/\((\d{3})\)/);
+            const statusCode = statusMatch ? parseInt(statusMatch[1], 10) : null;
+            if (statusCode === 402 || statusCode === 403 || statusCode === 429) {
+              const friendly = friendlyError(statusCode, errorMsg);
+              emitEvent({ type: "error", message: friendly.message, code: friendly.code });
+              return;
+            }
+
             if (toolAttempt === 0) {
               // Emit retrying status and wait before second attempt
               toolEmit({
@@ -430,7 +446,6 @@ export async function orchestrate(
               continue;
             }
             toolFailed = true;
-            const errorMsg = err instanceof Error ? err.message : "Tool execution failed";
             toolEmit({
               type: "tool_status",
               tool: toolCall.function.name,
