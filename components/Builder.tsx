@@ -1,11 +1,13 @@
 "use client";
 
 import { useState, useCallback, useRef, useEffect } from "react";
-import type { ChatMessage, StreamEvent, VerificationState, StoredSession } from "@/types";
-import { getSession, setSession } from "@/lib/storage";
+import type { ChatMessage, StreamEvent, VerificationState, StoredSession, StoredSite } from "@/types";
+import { getSession, setSession, getSites, addSite, removeSite } from "@/lib/storage";
+import { generateZip, downloadBlob } from "@/lib/export";
 import Header from "./Header";
 import ChatPanel from "./ChatPanel";
 import PreviewPanel from "./PreviewPanel";
+import SiteHistory from "./SiteHistory";
 
 type ToolStatusEntry = StreamEvent & { type: "tool_status" };
 
@@ -24,6 +26,7 @@ export default function Builder() {
     useState<VerificationState | null>(null);
   const [session, setSessionState] = useState<StoredSession | null>(null);
   const [error, setError] = useState<{ message: string } | null>(null);
+  const [sites, setSites] = useState<StoredSite[]>([]);
 
   // Use ref to always have latest messages in the async SSE handler
   const messagesRef = useRef(messages);
@@ -43,13 +46,14 @@ export default function Builder() {
   const retryCountRef = useRef(0);
   const lastUserMessageRef = useRef<string | null>(null);
 
-  // Restore session from localStorage on mount
+  // Restore session and site history from localStorage on mount
   useEffect(() => {
     const stored = getSession();
     if (stored) {
       setSessionState(stored);
       setVerificationState({ step: "verified", sessionId: stored.sessionId });
     }
+    setSites(getSites());
   }, []);
 
   const handleSendMessage = useCallback(async (content: string, isRetry = false) => {
@@ -157,11 +161,25 @@ export default function Builder() {
               });
               break;
 
-            case "website_ready":
+            case "website_ready": {
               retryCountRef.current = 0;
               setCurrentHtml(event.html);
               setCurrentCss(event.css);
               setCurrentImages(event.images);
+
+              // Auto-save to localStorage
+              const lastUserMsg = [...updatedMessages].reverse().find((m) => m.role === "user");
+              const site: StoredSite = {
+                id: crypto.randomUUID(),
+                prompt: lastUserMsg?.content ?? "Untitled site",
+                html: event.html,
+                css: event.css,
+                images: event.images,
+                createdAt: Date.now(),
+              };
+              addSite(site);
+              setSites(getSites());
+
               // Replace the raw HTML in the assistant message with a short note
               setMessages((prev) => {
                 const next = [...prev];
@@ -176,6 +194,7 @@ export default function Builder() {
                 return next;
               });
               break;
+            }
 
             case "tool_status":
               setToolStatuses((prev) => {
@@ -308,6 +327,23 @@ export default function Builder() {
     [verificationState, handleSendMessage]
   );
 
+  const handleExport = useCallback(async () => {
+    if (!currentHtml) return;
+    const blob = await generateZip(currentHtml, currentCss, currentImages);
+    downloadBlob(blob, "website.zip");
+  }, [currentHtml, currentCss, currentImages]);
+
+  const handleLoadSite = useCallback((site: StoredSite) => {
+    setCurrentHtml(site.html);
+    setCurrentCss(site.css);
+    setCurrentImages(site.images);
+  }, []);
+
+  const handleDeleteSite = useCallback((id: string) => {
+    removeSite(id);
+    setSites(getSites());
+  }, []);
+
   return (
     <div className="flex h-screen flex-col">
       <Header session={session} />
@@ -329,8 +365,15 @@ export default function Builder() {
             html={currentHtml}
             css={currentCss}
             images={currentImages}
-            onExport={() => {}}
+            onExport={handleExport}
           />
+          {sites.length > 0 && (
+            <SiteHistory
+              sites={sites}
+              onLoad={handleLoadSite}
+              onDelete={handleDeleteSite}
+            />
+          )}
         </div>
       </div>
     </div>
