@@ -1,7 +1,8 @@
 "use client";
 
-import { useState, useCallback, useRef } from "react";
-import type { ChatMessage, StreamEvent } from "@/types";
+import { useState, useCallback, useRef, useEffect } from "react";
+import type { ChatMessage, StreamEvent, VerificationState, StoredSession } from "@/types";
+import { getSession, setSession } from "@/lib/storage";
 import Header from "./Header";
 import ChatPanel from "./ChatPanel";
 import PreviewPanel from "./PreviewPanel";
@@ -19,10 +20,28 @@ export default function Builder() {
   const [toolStatuses, setToolStatuses] = useState<
     Map<string, ToolStatusEntry>
   >(new Map());
+  const [verificationState, setVerificationState] =
+    useState<VerificationState | null>(null);
+  const [session, setSessionState] = useState<StoredSession | null>(null);
 
   // Use ref to always have latest messages in the async SSE handler
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+
+  // Ref for sessionId so the SSE handler always has the latest
+  const sessionRef = useRef<string | null>(null);
+  sessionRef.current = session?.sessionId ?? null;
+
+  // Ref to track phone number during verification flow
+  const pendingPhoneRef = useRef<string | null>(null);
+
+  // Restore session from localStorage on mount
+  useEffect(() => {
+    const stored = getSession();
+    if (stored) {
+      setSessionState(stored);
+    }
+  }, []);
 
   const handleSendMessage = useCallback(async (content: string) => {
     const userMessage: ChatMessage = { role: "user", content };
@@ -42,7 +61,7 @@ export default function Builder() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           messages: updatedMessages,
-          sessionId: null,
+          sessionId: sessionRef.current,
         }),
       });
 
@@ -146,7 +165,57 @@ export default function Builder() {
                 next.set(event.tool, event);
                 return next;
               });
+
+              // Handle verification flow state transitions
+              if (
+                event.tool === "verify_phone" &&
+                event.status === "needs_input"
+              ) {
+                // The orchestrator paused after sending the code.
+                // Extract phone number from the message if possible.
+                const phoneMatch = event.message?.match(
+                  /(\+\d[\d\s-]{7,})/
+                );
+                const phone = phoneMatch?.[1] ?? pendingPhoneRef.current ?? "";
+                setVerificationState({ step: "code", phoneNumber: phone });
+              } else if (
+                event.tool === "check_verification" &&
+                event.status === "error"
+              ) {
+                // Verification failed — reset to code step for retry
+                setVerificationState((prev) => {
+                  if (prev && prev.step === "code") return { ...prev };
+                  return prev;
+                });
+              }
               break;
+
+            case "tool_result": {
+              // Check for check_verification success to persist session
+              const result = event.result as
+                | { sessionId?: string; verified?: boolean }
+                | null;
+              if (
+                event.tool === "check_verification" &&
+                result?.sessionId
+              ) {
+                const newSession: StoredSession = {
+                  phoneNumber:
+                    verificationState?.step === "code"
+                      ? verificationState.phoneNumber
+                      : "",
+                  sessionId: result.sessionId,
+                  createdAt: Date.now(),
+                };
+                setSession(newSession);
+                setSessionState(newSession);
+                setVerificationState({
+                  step: "verified",
+                  sessionId: result.sessionId,
+                });
+              }
+              break;
+            }
 
             case "error":
               setMessages((prev) => {
@@ -189,11 +258,29 @@ export default function Builder() {
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [verificationState]);
+
+  const handleVerificationInput = useCallback(
+    (input: string) => {
+      if (verificationState?.step === "phone") {
+        // User submitted a phone number — store it and send as message
+        pendingPhoneRef.current = input;
+        handleSendMessage(
+          `My phone number is ${input}, please send a verification code.`
+        );
+      } else if (verificationState?.step === "code") {
+        // User submitted a verification code — send as message
+        handleSendMessage(
+          `My verification code is ${input}`
+        );
+      }
+    },
+    [verificationState, handleSendMessage]
+  );
 
   return (
     <div className="flex h-screen flex-col">
-      <Header />
+      <Header session={session} />
       <div className="flex flex-1 overflow-hidden">
         <div className="flex w-1/2 flex-col border-r border-gray-200">
           <ChatPanel
@@ -201,8 +288,8 @@ export default function Builder() {
             toolStatuses={toolStatuses}
             onSendMessage={handleSendMessage}
             isLoading={isLoading}
-            verificationState={null}
-            onVerificationInput={() => {}}
+            verificationState={verificationState}
+            onVerificationInput={handleVerificationInput}
           />
         </div>
         <div className="flex w-1/2 flex-col">
