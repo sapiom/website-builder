@@ -9,13 +9,9 @@ export default function PreviewPanel({
 }: PreviewPanelProps) {
   const hasContent = html !== null;
 
-  const srcdoc = hasContent
-    ? `<!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css ?? ""}</style></head>
-<body>${html}</body>
-</html>`
-    : undefined;
+  // html from website_ready is already a complete document with its own
+  // <!DOCTYPE html>, <head>, and <style> — use it directly as srcdoc.
+  const srcdoc = hasContent ? html : undefined;
 
   return (
     <div className="flex h-full flex-col bg-gray-50">

@@ -15,7 +15,7 @@ You have access to tools that help you build better websites:
 Before building a website, verify the user's phone number using verify_phone. After sending the code, wait for the user to provide it, then call check_verification with the verification_request_id and the code they provide.
 
 When a user asks you to build a website:
-1. Use search_web to find relevant information about the topic (business details, industry trends, color schemes, etc.)
+1. Use search_web ONE TIME with a single, well-crafted query to find relevant information about the topic. Do NOT search multiple times — one search is enough.
 2. Use generate_image to create a hero image and any other visuals that would enhance the site. Generate 1-3 images as appropriate (e.g., hero image, background, logo). Use descriptive prompts that match the website theme.
 3. Use the search results and generated image URLs to create an accurate, visually rich website
 4. Generate a complete, self-contained HTML page with inline CSS
@@ -235,6 +235,7 @@ export async function orchestrate(
       model: MODEL,
       messages: internalMessages,
       stream: true,
+      max_tokens: 16000,
       tools: TOOL_DEFINITIONS,
     };
 

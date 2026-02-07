@@ -118,6 +118,19 @@ async function searchWeb(
 
   const data = await response.json();
 
+  // Trim the result to avoid blowing up the LLM context window.
+  // Keep the answer (capped) and just source names/URLs (no snippets).
+  const answer = typeof data.answer === "string"
+    ? data.answer.slice(0, 2000)
+    : data.answer;
+  const sources = Array.isArray(data.sources)
+    ? data.sources.slice(0, 5).map((s: { name?: string; url?: string }) => ({
+        name: s.name,
+        url: s.url,
+      }))
+    : [];
+  const truncated = { answer, sources };
+
   emitEvent({
     type: "tool_status",
     tool: "search_web",
@@ -127,10 +140,10 @@ async function searchWeb(
   emitEvent({
     type: "tool_result",
     tool: "search_web",
-    result: data,
+    result: truncated,
   });
 
-  return data;
+  return truncated;
 }
 
 async function verifyPhone(
