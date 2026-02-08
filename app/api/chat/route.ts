@@ -50,7 +50,16 @@ export async function POST(req: NextRequest) {
   // Gate: verified requests must have a registered agent + spending rule.
   // This prevents session spoofing — only phone numbers that completed
   // verification (which creates the agent) pass this check.
-  if (validatedPhoneNumber && validatedSessionId) {
+  if (validatedSessionId) {
+    // A sessionId without a phoneNumber is invalid — legitimate clients always
+    // send both after verification. Reject to prevent unmetered API calls.
+    if (!validatedPhoneNumber) {
+      return new Response(
+        JSON.stringify({ error: "Session requires a phone number. Please clear your session and verify again." }),
+        { status: 403, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
     try {
       const isRegistered = await validateAgentAndRule(validatedPhoneNumber);
       if (!isRegistered) {

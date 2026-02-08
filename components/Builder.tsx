@@ -93,7 +93,7 @@ export default function Builder() {
         body: JSON.stringify({
           messages: cleanedMessages,
           sessionId: sessionRef.current,
-          phoneNumber: session?.phoneNumber || undefined,
+          phoneNumber: session?.phoneNumber || pendingPhoneRef.current || undefined,
         }),
       });
 
