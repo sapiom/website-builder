@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import type { ChatMessage } from "@/types";
 import { createSSEStream } from "@/lib/stream";
 import { orchestrate } from "@/lib/orchestrator";
+import { validateAgentAndRule } from "@/lib/governance";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -45,6 +46,27 @@ export async function POST(req: NextRequest) {
   const validatedMessages = messages as ChatMessage[];
   const validatedSessionId = typeof sessionId === "string" ? sessionId : null;
   const validatedPhoneNumber = typeof phoneNumber === "string" ? phoneNumber : null;
+
+  // Gate: verified requests must have a registered agent + spending rule.
+  // This prevents session spoofing — only phone numbers that completed
+  // verification (which creates the agent) pass this check.
+  if (validatedPhoneNumber && validatedSessionId) {
+    try {
+      const isRegistered = await validateAgentAndRule(validatedPhoneNumber);
+      if (!isRegistered) {
+        return new Response(
+          JSON.stringify({ error: "Session not recognized. Please clear your session and verify again." }),
+          { status: 403, headers: { "Content-Type": "application/json" } }
+        );
+      }
+    } catch (err) {
+      console.error("Governance check failed for", validatedPhoneNumber, err);
+      return new Response(
+        JSON.stringify({ error: "Unable to verify session. Please try again." }),
+        { status: 500, headers: { "Content-Type": "application/json" } }
+      );
+    }
+  }
 
   const { stream, emit, close } = createSSEStream();
 

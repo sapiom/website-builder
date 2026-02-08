@@ -5,9 +5,11 @@ import type { ChatMessage, StreamEvent, VerificationState, StoredSession, Stored
 import { getSession, setSession, getSites, addSite, removeSite } from "@/lib/storage";
 import { generateZip, downloadBlob } from "@/lib/export";
 import Header from "./Header";
+import Footer from "./Footer";
 import ChatPanel from "./ChatPanel";
 import PreviewPanel from "./PreviewPanel";
 import SiteHistory from "./SiteHistory";
+import AboutPanel from "./AboutPanel";
 
 type ToolStatusEntry = StreamEvent & { type: "tool_status" };
 
@@ -25,8 +27,9 @@ export default function Builder() {
   const [verificationState, setVerificationState] =
     useState<VerificationState | null>(null);
   const [session, setSessionState] = useState<StoredSession | null>(null);
-  const [error, setError] = useState<{ message: string } | null>(null);
+  const [error, setError] = useState<{ message: string; code?: string } | null>(null);
   const [sites, setSites] = useState<StoredSite[]>([]);
+  const [aboutOpen, setAboutOpen] = useState(false);
 
   // Use ref to always have latest messages in the async SSE handler
   const messagesRef = useRef(messages);
@@ -275,17 +278,23 @@ export default function Builder() {
             case "error": {
               // Remove empty assistant placeholder
               setMessages((prev) => prev.filter((m, i) => !(i === prev.length - 1 && m.role === "assistant" && m.content === "")));
-              throw new Error(event.message);
+              const errWithCode = new Error(event.message);
+              (errWithCode as Error & { code?: string }).code = event.code;
+              throw errWithCode;
             }
           }
         }
       }
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : "Something went wrong. Please try again.";
+      const errorCode = (err as Error & { code?: string })?.code;
       // Remove empty assistant placeholder if still present
       setMessages((prev) => prev.filter((m, i) => !(i === prev.length - 1 && m.role === "assistant" && m.content === "")));
 
-      if (retryCountRef.current < 2 && lastUserMessageRef.current) {
+      // Don't auto-retry spending limit or rate limit — these aren't transient
+      const isNonRetryable = errorCode === "spending_limit" || errorCode === "rate_limit";
+
+      if (!isNonRetryable && retryCountRef.current < 2 && lastUserMessageRef.current) {
         // Auto-retry: increment count, wait, and re-send
         retryCountRef.current++;
         setIsLoading(false);
@@ -293,8 +302,8 @@ export default function Builder() {
         handleSendMessage(lastUserMessageRef.current, true);
         return;
       }
-      // Retries exhausted — show error banner
-      setError({ message: errorMsg });
+      // Retries exhausted or non-retryable — show error banner
+      setError({ message: errorMsg, code: errorCode });
       setIsLoading(false);
       return;
     }
@@ -346,7 +355,8 @@ export default function Builder() {
 
   return (
     <div className="flex h-screen flex-col">
-      <Header session={session} />
+      <Header session={session} onAboutClick={() => setAboutOpen(true)} />
+      <AboutPanel open={aboutOpen} onClose={() => setAboutOpen(false)} />
       <div className="flex flex-1 overflow-hidden">
         <div className="flex w-1/2 flex-col border-r border-gray-200">
           <ChatPanel
@@ -376,6 +386,7 @@ export default function Builder() {
           )}
         </div>
       </div>
+      <Footer />
     </div>
   );
 }

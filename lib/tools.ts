@@ -1,5 +1,6 @@
 import type { ToolDefinition, ToolExecutor, ToolContext, StreamEvent } from "@/types";
 import { sapiomFetch } from "./sapiom";
+import { registerAgentWithSpendingRule } from "./governance";
 
 // ── Tool Definitions (OpenAI function-calling format) ──
 
@@ -273,6 +274,42 @@ async function checkVerification(
     });
 
     return { error: "Invalid verification code" };
+  }
+
+  // Set up agent + spending rule for this phone number
+  const phoneNumber = context?.agentName;
+  if (phoneNumber) {
+    emitEvent({
+      type: "tool_status",
+      tool: "check_verification",
+      status: "running",
+      message: "Setting up spending limits...",
+    });
+
+    const MAX_RETRIES = 3;
+    let setupSucceeded = false;
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+      try {
+        await registerAgentWithSpendingRule(phoneNumber);
+        setupSucceeded = true;
+        break;
+      } catch (err) {
+        console.error(`Agent/rule setup attempt ${attempt} failed:`, err);
+        if (attempt < MAX_RETRIES) {
+          await new Promise((r) => setTimeout(r, 500 * attempt));
+        }
+      }
+    }
+
+    if (!setupSucceeded) {
+      emitEvent({
+        type: "tool_status",
+        tool: "check_verification",
+        status: "error",
+        message: "Failed to set up spending limits. Please try again.",
+      });
+      return { error: "Failed to set up spending limits after multiple attempts" };
+    }
   }
 
   const result = {

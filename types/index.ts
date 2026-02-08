@@ -59,7 +59,7 @@ export interface ChatPanelProps {
   isLoading: boolean;
   verificationState: VerificationState | null;
   onVerificationInput: (input: string) => void;
-  error: { message: string } | null;
+  error: { message: string; code?: string } | null;
   onRetry: () => void;
 }
 
