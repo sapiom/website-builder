@@ -111,6 +111,11 @@ async function searchWeb(
   emitEvent: (event: StreamEvent) => void,
   context?: ToolContext
 ): Promise<unknown> {
+  // SECURITY FIX: Enforce session binding before executing paid search tools
+  if (!context?.agentName) {
+    throw new Error("Unauthorized: Search requires an active verified session.");
+  }
+
   const query = args.query as string;
   const numResults = (args.num_results as number) ?? 5;
 
@@ -124,7 +129,7 @@ async function searchWeb(
   const response = await sapiomFetch("linkup", "/v1/search", {
     method: "POST",
     body: { q: query, depth: "standard", outputType: "sourcedAnswer" },
-    agentName: context?.agentName,
+    agentName: context.agentName,
   });
 
   if (!response.ok) {
@@ -186,6 +191,11 @@ async function verifyPhone(
   emitEvent: (event: StreamEvent) => void,
   context?: ToolContext
 ): Promise<unknown> {
+  // SECURITY FIX: Ensure context is present to track verification limits and cost
+  if (!context?.agentName) {
+    throw new Error("Unauthorized: Verification requires an initialized session context.");
+  }
+
   const phoneNumber = args.phone_number as string;
 
   emitEvent({
@@ -200,7 +210,7 @@ async function verifyPhone(
     body: {
       target: { type: "phone_number", value: phoneNumber },
     },
-    agentName: context?.agentName,
+    agentName: context.agentName,
   });
 
   if (!response.ok) {
@@ -231,6 +241,11 @@ async function checkVerification(
   emitEvent: (event: StreamEvent) => void,
   context?: ToolContext
 ): Promise<unknown> {
+  // SECURITY FIX: Explicitly require the context to authorize the code check
+  if (!context?.agentName) {
+    throw new Error("Unauthorized: Verification check requires an initialized session context.");
+  }
+
   const verificationRequestId = args.verification_request_id as string;
   const code = args.code as string;
 
@@ -247,7 +262,7 @@ async function checkVerification(
       verificationRequestId,
       code,
     },
-    agentName: context?.agentName,
+    agentName: context.agentName,
   });
 
   if (!response.ok) {
@@ -277,39 +292,37 @@ async function checkVerification(
   }
 
   // Set up agent + spending rule for this phone number
-  const phoneNumber = context?.agentName;
-  if (phoneNumber) {
+  const phoneNumber = context.agentName;
+  emitEvent({
+    type: "tool_status",
+    tool: "check_verification",
+    status: "running",
+    message: "Setting up spending limits...",
+  });
+
+  const MAX_RETRIES = 3;
+  let setupSucceeded = false;
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      await registerAgentWithSpendingRule(phoneNumber);
+      setupSucceeded = true;
+      break;
+    } catch (err) {
+      console.error(`Agent/rule setup attempt ${attempt} failed:`, err);
+      if (attempt < MAX_RETRIES) {
+        await new Promise((r) => setTimeout(r, 500 * attempt));
+      }
+    }
+  }
+
+  if (!setupSucceeded) {
     emitEvent({
       type: "tool_status",
       tool: "check_verification",
-      status: "running",
-      message: "Setting up spending limits...",
+      status: "error",
+      message: "Failed to set up spending limits. Please try again.",
     });
-
-    const MAX_RETRIES = 3;
-    let setupSucceeded = false;
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-      try {
-        await registerAgentWithSpendingRule(phoneNumber);
-        setupSucceeded = true;
-        break;
-      } catch (err) {
-        console.error(`Agent/rule setup attempt ${attempt} failed:`, err);
-        if (attempt < MAX_RETRIES) {
-          await new Promise((r) => setTimeout(r, 500 * attempt));
-        }
-      }
-    }
-
-    if (!setupSucceeded) {
-      emitEvent({
-        type: "tool_status",
-        tool: "check_verification",
-        status: "error",
-        message: "Failed to set up spending limits. Please try again.",
-      });
-      return { error: "Failed to set up spending limits after multiple attempts" };
-    }
+    return { error: "Failed to set up spending limits after multiple attempts" };
   }
 
   const result = {
@@ -344,6 +357,11 @@ async function generateImage(
   emitEvent: (event: StreamEvent) => void,
   context?: ToolContext
 ): Promise<unknown> {
+  // SECURITY FIX: Enforce session binding before executing paid image generation tools
+  if (!context?.agentName) {
+    throw new Error("Unauthorized: Image generation requires an active verified session.");
+  }
+
   const prompt = args.prompt as string;
   const aspectRatio = (args.aspect_ratio as string) ?? "16:9";
   const imageSize = ASPECT_RATIO_TO_IMAGE_SIZE[aspectRatio] ?? "landscape_16_9";
@@ -358,7 +376,7 @@ async function generateImage(
   const response = await sapiomFetch("fal", "/v1/run/fal-ai/flux/dev", {
     method: "POST",
     body: { prompt, image_size: imageSize, num_images: 1 },
-    agentName: context?.agentName,
+    agentName: context.agentName,
   });
 
   if (!response.ok) {

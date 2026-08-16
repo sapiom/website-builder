@@ -8,6 +8,15 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
+  // SECURITY FIX: Enforce request body size limits to prevent memory exhaustion
+  const contentLength = req.headers.get("content-length");
+  if (contentLength && parseInt(contentLength, 10) > 50000) {
+    return new Response(
+      JSON.stringify({ error: "Payload too large" }),
+      { status: 413, headers: { "Content-Type": "application/json" } }
+    );
+  }
+
   let body: { messages?: unknown; sessionId?: unknown; phoneNumber?: unknown };
   try {
     body = await req.json();
@@ -47,39 +56,37 @@ export async function POST(req: NextRequest) {
   const validatedSessionId = typeof sessionId === "string" ? sessionId : null;
   const validatedPhoneNumber = typeof phoneNumber === "string" ? phoneNumber : null;
 
-  // Gate: verified requests must have a registered agent + spending rule.
-  // This prevents session spoofing — only phone numbers that completed
-  // verification (which creates the agent) pass this check.
-  if (validatedSessionId) {
-    // A sessionId without a phoneNumber is invalid — legitimate clients always
-    // send both after verification. Reject to prevent unmetered API calls.
-    if (!validatedPhoneNumber) {
+  // SECURITY FIX: Unauthenticated access bypass prevented.
+  // We strictly require both a sessionId and a phoneNumber for ANY orchestration.
+  // The previous implementation used `if (validatedSessionId)`, which allowed callers
+  // to bypass governance simply by omitting the sessionId in the request payload.
+  if (!validatedSessionId || !validatedPhoneNumber) {
+    return new Response(
+      JSON.stringify({ error: "Unauthorized: A valid verified session and phone number are strictly required." }),
+      { status: 401, headers: { "Content-Type": "application/json" } }
+    );
+  }
+
+  try {
+    // Gate: verified requests must have a registered agent + spending rule.
+    const isRegistered = await validateAgentAndRule(validatedPhoneNumber);
+    if (!isRegistered) {
       return new Response(
-        JSON.stringify({ error: "Session requires a phone number. Please clear your session and verify again." }),
+        JSON.stringify({ error: "Session not recognized. Please clear your session and verify again." }),
         { status: 403, headers: { "Content-Type": "application/json" } }
       );
     }
-
-    try {
-      const isRegistered = await validateAgentAndRule(validatedPhoneNumber);
-      if (!isRegistered) {
-        return new Response(
-          JSON.stringify({ error: "Session not recognized. Please clear your session and verify again." }),
-          { status: 403, headers: { "Content-Type": "application/json" } }
-        );
-      }
-    } catch (err) {
-      console.error("Governance check failed for", validatedPhoneNumber, err);
-      return new Response(
-        JSON.stringify({ error: "Unable to verify session. Please try again." }),
-        { status: 500, headers: { "Content-Type": "application/json" } }
-      );
-    }
+  } catch (err) {
+    console.error("Governance check failed for", validatedPhoneNumber, err);
+    return new Response(
+      JSON.stringify({ error: "Unable to verify session. Please try again." }),
+      { status: 500, headers: { "Content-Type": "application/json" } }
+    );
   }
 
   const { stream, emit, close } = createSSEStream();
 
-  // Run orchestration in background — don't await, let it stream
+  // Run orchestration in background
   orchestrate(validatedMessages, validatedSessionId, emit, validatedPhoneNumber)
     .then(() => close())
     .catch((err) => {
