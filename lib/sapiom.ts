@@ -1,14 +1,9 @@
 import { createFetch } from "@sapiom/fetch";
 
-const defaultClient = createFetch({
-  apiKey: process.env.SAPIOM_API_KEY,
-});
-
 // Cache clients by agentName to avoid recreating on every call
 const agentClients = new Map<string, typeof fetch>();
 
-function getClient(agentName?: string): typeof fetch {
-  if (!agentName) return defaultClient;
+function getClient(agentName: string): typeof fetch {
   let client = agentClients.get(agentName);
   if (!client) {
     client = createFetch({
@@ -31,6 +26,12 @@ export async function sapiomFetch(
   } = {}
 ): Promise<Response> {
   const { method = "POST", body, headers = {}, agentName } = options;
+
+  // SECURITY FIX: Prevent unauthenticated paid-API abuse by strictly requiring a verified session (agentName).
+  // This ensures that the server's default SAPIOM_API_KEY cannot be consumed by unauthenticated callers.
+  if (!agentName) {
+    throw new Error("Unauthorized: Paid API requests require a verified session/agent.");
+  }
 
   const url = `https://${service}.services.sapiom.ai${path}`;
   const client = getClient(agentName);
