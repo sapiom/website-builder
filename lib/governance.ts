@@ -41,12 +41,23 @@ async function listAgents(): Promise<AgentRecord[]> {
   const json = await res.json();
   // JSON:API format — data is nested under attributes
   const raw: unknown[] = json.data ?? json;
-  return raw.map((entry: any) => ({
-    id: entry.id,
-    name: entry.name ?? entry.attributes?.name,
-    label: entry.label ?? entry.attributes?.label,
-    status: entry.status ?? entry.attributes?.status,
-  }));
+  // Narrow each entry without `any`: treat it as an opaque record and read
+  // only the string fields we need.
+  return raw.map((entry) => {
+    const record = entry as {
+      id?: string;
+      name?: string;
+      label?: string;
+      status?: string;
+      attributes?: { name?: string; label?: string; status?: string };
+    };
+    return {
+      id: record.id ?? "",
+      name: record.name ?? record.attributes?.name ?? "",
+      label: record.label ?? record.attributes?.label ?? "",
+      status: record.status ?? record.attributes?.status ?? "",
+    };
+  });
 }
 
 /** Create an agent with the given phone number as its name. Returns the agent UUID. */
@@ -85,10 +96,18 @@ async function listSpendingRules(): Promise<RuleRecord[]> {
   }
   const json = await res.json();
   const raw: unknown[] = json.data ?? json;
-  return raw.map((entry: any) => ({
-    id: entry.id,
-    name: entry.name ?? entry.attributes?.name,
-  }));
+  // Narrow each entry without `any` (see listAgents for the same pattern).
+  return raw.map((entry) => {
+    const record = entry as {
+      id?: string;
+      name?: string;
+      attributes?: { name?: string };
+    };
+    return {
+      id: record.id ?? "",
+      name: record.name ?? record.attributes?.name ?? "",
+    };
+  });
 }
 
 /** Create a $1/30-day rolling spending rule bound to the given agent. */
@@ -128,7 +147,16 @@ async function createSpendingRule(
 
 // In-memory cache of phone numbers we've confirmed have agent + rule.
 // Avoids hitting the governance API on every chat message.
+// Bounded: without a cap, arbitrary client-supplied phone numbers could grow
+// this set without limit. Cleared wholesale when the cap is exceeded — a
+// false negative only costs one extra governance API lookup.
+const MAX_CONFIRMED_PHONES = 1000;
 const confirmedPhones = new Set<string>();
+
+function cacheConfirmedPhone(phoneNumber: string): void {
+  if (confirmedPhones.size >= MAX_CONFIRMED_PHONES) confirmedPhones.clear();
+  confirmedPhones.add(phoneNumber);
+}
 
 /**
  * Validate that a registered agent AND spending rule exist for this phone number.
@@ -153,7 +181,7 @@ export async function validateAgentAndRule(
   );
   if (!hasRule) return false;
 
-  confirmedPhones.add(phoneNumber);
+  cacheConfirmedPhone(phoneNumber);
   return true;
 }
 
@@ -197,5 +225,5 @@ export async function registerAgentWithSpendingRule(
     await createSpendingRule(agentId, phoneNumber);
   }
 
-  confirmedPhones.add(phoneNumber);
+  cacheConfirmedPhone(phoneNumber);
 }

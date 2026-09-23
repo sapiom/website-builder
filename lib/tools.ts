@@ -1,6 +1,16 @@
 import type { ToolDefinition, ToolExecutor, ToolContext, StreamEvent } from "@/types";
 import { sapiomFetch } from "./sapiom";
 import { registerAgentWithSpendingRule } from "./governance";
+import {
+  recordPendingVerification,
+  getPendingPhone,
+  recordSession,
+} from "./session-store";
+
+// E.164: leading + followed by 8–15 digits. Enforced server-side because the
+// value originates from LLM-parsed user input and each send costs real money
+// (SMS via Prelude) — malformed numbers must never reach the provider.
+const E164_REGEX = /^\+[1-9]\d{7,14}$/;
 
 // ── Tool Definitions (OpenAI function-calling format) ──
 
@@ -188,6 +198,17 @@ async function verifyPhone(
 ): Promise<unknown> {
   const phoneNumber = args.phone_number as string;
 
+  // Validate the number before paying for an SMS send.
+  if (typeof phoneNumber !== "string" || !E164_REGEX.test(phoneNumber)) {
+    emitEvent({
+      type: "tool_status",
+      tool: "verify_phone",
+      status: "error",
+      message: "Invalid phone number format",
+    });
+    return { error: "Phone number must be in E.164 format (e.g., +14155551234)" };
+  }
+
   emitEvent({
     type: "tool_status",
     tool: "verify_phone",
@@ -211,6 +232,11 @@ async function verifyPhone(
   }
 
   const data = await response.json();
+
+  // Bind the verification request to this phone number server-side so that
+  // check_verification can later bind the resulting session to the same
+  // number — the client never gets to assert the phone number on its own.
+  recordPendingVerification(data.id, phoneNumber);
 
   emitEvent({
     type: "tool_result",
@@ -276,8 +302,11 @@ async function checkVerification(
     return { error: "Invalid verification code" };
   }
 
-  // Set up agent + spending rule for this phone number
-  const phoneNumber = context?.agentName;
+  // Set up agent + spending rule for this phone number.
+  // Prefer the phone number bound server-side when the verification request
+  // was created — the client-supplied context.agentName is only a fallback.
+  const phoneNumber =
+    getPendingPhone(verificationRequestId) ?? context?.agentName;
   if (phoneNumber) {
     emitEvent({
       type: "tool_status",
@@ -310,6 +339,12 @@ async function checkVerification(
       });
       return { error: "Failed to set up spending limits after multiple attempts" };
     }
+  }
+
+  // Bind the issued session to the verified phone number server-side so the
+  // chat route can reject sessionId/phoneNumber pairs it never issued.
+  if (phoneNumber) {
+    recordSession(data.id, phoneNumber);
   }
 
   const result = {
