@@ -282,7 +282,9 @@ export async function orchestrate(
     let response: Response | null = null;
     const LLM_MAX_ATTEMPTS = 3;
     for (let attempt = 0; attempt < LLM_MAX_ATTEMPTS; attempt++) {
-      const backoffMs = attempt === 1 ? 1000 : 2000;
+      // Increasing backoff: first retry waits 1s, second waits 2s.
+      // (Previously inverted — the first retry waited longer than the second.)
+      const backoffMs = attempt === 0 ? 1000 : 2000;
       try {
         response = await sapiomFetch("openrouter", "/v1/chat/completions", {
           method: "POST",
